@@ -60,4 +60,4 @@ def _register_task() -> None:
 
 
 _register_task()
-__version__ = "1.3.0"
+__version__ = "1.4.0"

@@ -90,6 +90,13 @@ class Reading:
     def marks_for(self, keys: list[str], ordinal: bool) -> list[str]:
         """Marks for the options: a rubric's own digits when usable, else `0..9A..Z`; letters
         for a choice. A mark the head lacks is taken from the embedding it was copied from."""
+        if ordinal and self.prompt_cfg.get("score_marks") == "position":
+            # decider-mini 1.7 feeding: the model sees a score's levels as 0..n-1 in the client's
+            # order, never the client's keys; a score outside `score_levels` is refused
+            lo, hi = self.prompt_cfg.get("score_levels", [2, 10])
+            if not lo <= len(keys) <= hi:
+                raise ValueError(f"a score takes from {lo} to {hi} levels, got {len(keys)}")
+            return list("0123456789"[: len(keys)])
         if ordinal:
             own = [str(k) for k in keys]
             if len(own) <= 10 and all(x.isdigit() and len(x) == 1 and self.has_mark(x)
@@ -119,9 +126,22 @@ class Reading:
         # how an option is listed and how the answer opens are the checkpoint's wording too;
         # without the keys, `A. text` and the yes/no tail
         line = C("option_line", "{mark}. {text}")
+        asked = marks
+        lines = [line.format(mark=m, text=d) for m, (_, d) in zip(marks, options)]
+        if ordinal and self.prompt_cfg.get("score_ordinal") and len(marks) >= 2:
+            # decider-mini 1.7 thresholds: level lines «k. >= text», the top one «K-1. = text»,
+            # the last line names marks 1..K-1 (mark k reads as P(level >= k))
+            ask, asked = C("score_ask_ordinal", "{marks}."), marks[1:]
+            rest = C("score_ordinal_line", "{mark}. >= {text}")
+            last = C("score_ordinal_line_last", "{mark}. = {text}")
+            lines = [(last if i == len(marks) - 1 else rest).format(mark=m, text=d)
+                     for i, (m, (_, d)) in enumerate(zip(marks, options))]
+        # `{marks}` in the ask line names the allowed answers ("0, 1, 2 or 3"; decider-mini 1.7);
+        # an ask line without it is used as written
+        named = asked[0] if len(asked) == 1 else ", ".join(asked[:-1]) + " or " + asked[-1]
         body = (f"<state>\n{self.fold(state)}\n</state>\n\n{instructions}\n\n"
-                + "\n".join(line.format(mark=m, text=d) for m, (_, d) in zip(marks, options))
-                + f"\n\n{ask}")
+                + "\n".join(lines)
+                + f"\n\n{ask.replace('{marks}', named)}")
         return (self.render(C("system", self.CHOICE_SYSTEM), body)
                 + C("tail", self.prompt_cfg["tail"]))
 
@@ -215,6 +235,27 @@ class Reading:
         s = sum(e.values())
         return {k: x / s for k, x in e.items()}
 
+    def unsure_independent(self) -> bool:
+        """`unsure_head: "independent"` in `prompt.json` (decider-mini 1.7): `unsure` is a head of
+        its own, P(unsure) = σ(u), and the answers keep their own softmax. Without the key the
+        three answers are one softmax, as every earlier checkpoint was read."""
+        return self.prompt_cfg.get("unsure_head") == "independent"
+
+    def _tfu_independent(self, logits: dict) -> dict:
+        """The three answers of an independent unsure head: P(unsure) = σ((u + unsure_offset) /
+        unsure_temperature), true and false share the rest as softmax(answers /
+        temperature_with_unsure), the shift moving true against false (the host reader's rule)."""
+        cal = self.prompt_cfg.get("calibration", {}).get("three_answers") or {}
+        u = logits["unsure"]
+        pu = 1 / (1 + math.exp(-(u + float(cal.get("unsure_offset", 0.0)))
+                               / float(cal.get("unsure_temperature", 1.0))))
+        t = float(cal.get("temperature_with_unsure", 1.0))
+        s = self.shift("three_answers")
+        yes, no = logits["true"] / t + s / 2, logits["false"] / t - s / 2
+        m = max(yes, no)
+        ey, en = math.exp(yes - m), math.exp(no - m)
+        return {"true": (1 - pu) * ey / (ey + en), "false": (1 - pu) * en / (ey + en), "unsure": pu}
+
     def read(self, kind: str, logits: dict, legend: dict, marks: list[str] | None = None) -> dict:
         """Logits to the answer body of this question type.
 
@@ -226,6 +267,13 @@ class Reading:
             two = {k: logits[k] for k in list(logits)[:2]}
             return {"type": "noul", "noul": self._soft(two, "verdict")[list(two)[0]]}
         mode = {"tfu": "three_answers", "choice": "choice", "score": "scale"}[kind]
+        if kind == "score" and self.prompt_cfg.get("score_ordinal"):
+            raise ValueError("this checkpoint reads a score as level thresholds (`score_ordinal`), "
+                             "which this reader does not implement")
+        if kind == "tfu" and self.unsure_independent():
+            p = self._tfu_independent(logits)
+            lead = max(p, key=p.get)
+            return {"type": "tfu", "tfu": lead, "probabilities": p, "confidence": p[lead]}
         p = self._soft(logits, mode)
         lead = max(p, key=p.get)
         if kind == "score":

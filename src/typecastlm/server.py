@@ -128,7 +128,15 @@ class Reader(Reading):
         self.col = {name: i for i, name in enumerate(self.labels)}
         self.marks = {n[len("mark_"):]: i for n, i in self.col.items()
                       if n.startswith("mark_")}
-        self._rows: dict = {}                    # mark -> the rows that read it
+        # A head trained per question kind (decider-mini 1.6.0: other true/false rows for noul and tfu, other mark rows for choice and
+        # score) carries them as extra labels `<kind>:<name>` after the 39 shared ones; a reader of an earlier version ignores them
+        # (they are neither the first three nor `mark_*`) and reads the shared rows. Without such labels every kind reads the shared rows.
+        self.kinded: dict = {}
+        for n, i in self.col.items():
+            if ":" in n:
+                k, nm = n.split(":", 1)
+                self.kinded.setdefault(k, {})[nm] = i
+        self._rows: dict = {}                    # (kind or None, mark) -> the rows that read it
         self._tied = bool(getattr(self.model.config, "tie_word_embeddings", True))
         self._extra = self._head_rows(model)     # an untied checkpoint may give a mark several rows (head.json); score.weight holds one per label
         self.prompt_cfg, self.prompt_source = self._prompt(model, prompt)
@@ -264,6 +272,16 @@ class Reader(Reading):
     def has_mark(self, mark: str) -> bool:
         return self.mark_rows(mark) is not None
 
+    def _yn_index(self, kind: str | None) -> list[int]:
+        """The head's rows of the three answers for this kind: its own `<kind>:true/false/unsure` when the checkpoint has them, else
+        the shared first three."""
+        own = self.kinded.get(kind or "", {})
+        return [own[n] for n in self.EXPECTED] if all(n in own for n in self.EXPECTED) else [0, 1, 2]
+
+    def _yn(self, h, kind: str | None):
+        """Logits of the three answers (true, false, unsure) from the trunk's last state(s), read with this kind's rows."""
+        return self.model.score(h.to(self.model.score.weight.dtype)).float()[..., self._yn_index(kind)]
+
     def _head_rows(self, model: str) -> dict:
         """Marks that have more than one row in `head.json`, for an UNTIED checkpoint only: mark -> [rows, hidden].
 
@@ -284,7 +302,7 @@ class Reader(Reading):
         return {n[len("mark_"):]: self.torch.tensor(r, dtype=self.torch.float32) for n, r in rows.items()
                 if n.startswith("mark_") and len(r) > 1 and all(len(x) == hidden for x in r)}
 
-    def mark_rows(self, mark: str):
+    def mark_rows(self, mark: str, kind: str | None = None):
         """The directions that read this mark, or None if there are none.
 
         A mark is read by the head: its `mark_*` row is the vector the model writes that mark
@@ -294,6 +312,11 @@ class Reader(Reading):
         is read, never their mean: averaging mixes an exact measurement with its weak copies
         (0.858 against 0.873 on ARC). An untied model has only the head's row.
         """
+        own = self.kinded.get(kind or "", {}).get("mark_" + mark)
+        if own is not None:                      # this kind's own row; the shared ones are another kind's
+            if (kind, mark) not in self._rows:
+                self._rows[(kind, mark)] = self.model.score.weight[own].float()[None]
+            return self._rows[(kind, mark)]
         if mark not in self._rows and mark in self._extra:
             self._rows[mark] = self._extra[mark].to(self.device)
         if mark not in self._rows:
@@ -323,30 +346,34 @@ class Reader(Reading):
         """The answer body from the trunk's last state: the head's three rows for a yes/no
         question, the marks' rows for a choice or a rubric."""
         with self.torch.no_grad():
+            kind = self.kind_of(q)
             if marks is None:                    # the three answers always have head rows
-                z = self.model.score(h.to(self.model.score.weight.dtype)).float()[:3].cpu()
+                z = self._yn(h, kind).cpu()
             else:
-                z = self.torch.tensor([float((self.mark_rows(m) @ h).max()) for m in marks])
+                z = self.torch.tensor([float((self.mark_rows(m, kind) @ h).max()) for m in marks])
         logits = {k: float(v) for k, v in zip(keys, z)}
-        out = self.read(self.kind_of(q), logits, legend, marks)
+        out = self.read(kind, logits, legend, marks)
         out["logits"] = logits
         return out
 
-    def _mark_matrix(self):
-        """Every mark's rows stacked into one matrix, and each mark's slice of it: a batch of
+    def _mark_matrix(self, kind: str | None = None):
+        """Every mark's rows (this kind's when the head has them) stacked into one matrix, and each mark's slice of it: a batch of
         marks questions is read with one product instead of one per mark and row."""
-        if getattr(self, "_marks_W", None) is None:
+        key = kind if any(n.startswith("mark_") for n in self.kinded.get(kind or "", {})) else None
+        if not hasattr(self, "_marks_by"):
+            self._marks_by = {}
+        if key not in self._marks_by:
             rows, at = [], {}
             for c in dict.fromkeys(self.ORDINAL + self.LETTERS):
-                m = self.mark_rows(c)
+                m = self.mark_rows(c, key)
                 if m is not None:
                     at[c] = (sum(len(x) for x in rows), len(m))
                     rows.append(m)
-            self._marks_W = self.torch.cat(rows).to(self.device) if rows else None
-            self._marks_at = at
-        return self._marks_W, self._marks_at
+            self._marks_by[key] = (self.torch.cat(rows).to(self.device) if rows else None, at)
+        return self._marks_by[key]
 
-    def read_rows(self, ids: list[list[int]], marks: list[list[str] | None]) -> list[list[float]]:
+    def read_rows(self, ids: list[list[int]], marks: list[list[str] | None],
+                  kinds: list[str] | None = None) -> list[list[float]]:
         """Prompts of any questions, one right-padded pass: each row's logits, in the order of its
         answer names — the three answers for a yes/no question, its marks for the others. The
         verdict goes through `score` as `_answer_from` reads it; marks take the strongest row."""
@@ -359,17 +386,19 @@ class Reader(Reading):
             h = h[T.arange(len(ids), device=self.device),
                   T.tensor([len(x) - 1 for x in ids], device=self.device)]
             out: list = [None] * len(ids)
-            yn = [i for i, m in enumerate(marks) if m is None]
-            if yn:
-                Z = self.model.score(h[yn].to(self.model.score.weight.dtype))[:, :3].float().cpu()
-                for i, z in zip(yn, Z.tolist()):
-                    out[i] = z
-            mk = [i for i, m in enumerate(marks) if m is not None]
-            if mk:
-                W, at = self._mark_matrix()
-                Z = (h[mk].float() @ W.T).cpu()
-                for i, z in zip(mk, Z):
-                    out[i] = [float(z[at[m][0]: at[m][0] + at[m][1]].max()) for m in marks[i]]
+            kinds = kinds or [None] * len(ids)
+            for kd in dict.fromkeys(kinds):      # one product per kind: a kind may have rows of its own
+                yn = [i for i, m in enumerate(marks) if m is None and kinds[i] == kd]
+                if yn:
+                    Z = self._yn(h[yn], kd).cpu()
+                    for i, z in zip(yn, Z.tolist()):
+                        out[i] = z
+                mk = [i for i, m in enumerate(marks) if m is not None and kinds[i] == kd]
+                if mk:
+                    W, at = self._mark_matrix(kd)
+                    Z = (h[mk].float() @ W.T).cpu()
+                    for i, z in zip(mk, Z):
+                        out[i] = [float(z[at[m][0]: at[m][0] + at[m][1]].max()) for m in marks[i]]
         return out
 
     BATCH_ROWS = 16                             # tails read at once from one copy of the cache
@@ -474,15 +503,15 @@ class Reader(Reading):
             with self.torch.no_grad():
                 h, n = shared_state.last_hidden(self.model.model, ids, pad, self.device)
                 if verdict:
-                    Z = self.model.score(h.to(self.model.score.weight.dtype))[:, :3].float().cpu()
+                    Z = {kd: self._yn(h, kd).cpu() for kd in {prepared[k][0] for k in keys}}
             tokens += n
             for row, k in enumerate(keys):
                 kind, _, names, marks, legend = prepared[k]
                 if verdict:
-                    z = Z[row]
+                    z = Z[kind][row]
                 else:
                     hr = h[row].float()
-                    z = [float((self.mark_rows(m) @ hr).max()) for m in marks]
+                    z = [float((self.mark_rows(m, kind) @ hr).max()) for m in marks]
                 logits = {name: float(v) for name, v in zip(names, z)}
                 out[k] = self.read(kind, logits, legend, marks) | {"logits": logits}
         return {k: out[k] for k in questions}, tokens

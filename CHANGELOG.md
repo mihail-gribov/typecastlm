@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.0 (package) — 2026-12-27
+
+- The decider-mini 1.7 feeding, switched on by keys of `prompt.json` (the first such checkpoint is Inola Decider Open 1.8.4): `score_marks: "position"` shows a rubric's levels to the model as `0..n-1` in the caller's order and refuses a rubric outside `score_levels`; `{marks}` in `marks.choice_ask` / `marks.score_ask_digits` names the allowed answers ("A, B or C"); `unsure_head: "independent"` reads `unsure` of a three-answer question as its own head, P(unsure) = σ((u + unsure_offset) / unsure_temperature), true and false sharing the rest at `temperature_with_unsure`. Both readers (`reading.py`, `local.py`); `score_ordinal` (level thresholds) is refused, not read. On 6 704 questions of the decider-mini 1.8 validation set the prompt equals the trainer's character for character, and a 1.6.0 `prompt.json` builds the same prompts as before. `local.py` now applies the calibration `shift` too, as `reading.py` does.
+
+- A head trained per question kind: a checkpoint may carry, after its 39 shared labels, extra labels `<kind>:<name>` — `tfu:true`, `tfu:false`, `tfu:unsure`, `score:mark_A`, … — and the readers (`server.Reader`, `local`, the embedding route through `head.json`, the batcher) read that kind's own rows, the shared ones for every kind and mark without them. The first such checkpoint is Inola Decider Open 1.6.0 (other yes/no rows for the three-answer question, other mark rows for rubrics than for choices). Earlier readers ignore the extra labels and read the shared rows; earlier checkpoints read exactly as before.
+
 ## 1.3.0 (package) — 2026-11-16
 
 - The `decision` task of transformers' `pipeline`: `import typecastlm.pipeline` (or `import typecastlm` after transformers) registers it, and `pipeline("decision", model=…)` answers `decide(state, question)` for all four question types with the reader's own prompt, rows and calibration. `Reader.around(model, tokenizer)` builds a reader around weights that are already loaded.

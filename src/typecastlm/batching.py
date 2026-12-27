@@ -130,7 +130,7 @@ class Batcher:
 
     def _pass(self, rows: list, ids: list[list[int]]):
         try:
-            Z = self.reader.read_rows(ids, [x[5] for x in rows])
+            Z = self.reader.read_rows(ids, [x[5] for x in rows], [x[2] for x in rows])
         except BaseException as e:
             for x in rows:
                 self._finish(x[0], error=e)

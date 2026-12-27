@@ -265,9 +265,15 @@ class EmbeddingReader(Reading):
     def answer(self, state, q: dict) -> tuple[dict, int]:
         text, keys, marks, legend = self.prepare(state, q)
         h = self.vector(text)
+        kind = self.kind_of(q)
         names = list(self.EXPECTED) if marks is None else [f"mark_{m}" for m in marks]
+        # a head trained per question kind lists this kind's rows as `<kind>:<name>` in head.json; the shared ones otherwise
+        if marks is None:
+            names = [f"{kind}:{n}" for n in names] if all(f"{kind}:{n}" in self.rows for n in names) else names
+        else:
+            names = [f"{kind}:{n}" if f"{kind}:{n}" in self.rows else n for n in names]
         logits = dict(zip(keys, self.logits_of(h, names)))
-        out = self.read(self.kind_of(q), logits, legend, marks)
+        out = self.read(kind, logits, legend, marks)
         out["logits"] = logits
         ids = self.tokenize(text) if self._tokens is None else None
         return out, (self._tokens if self._tokens is not None

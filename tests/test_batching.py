@@ -36,7 +36,7 @@ class Fake(Reading):
     def tok(self, texts, add_special_tokens=False):
         return {"input_ids": [[1] * len(t) for t in texts]}
 
-    def read_rows(self, ids, marks):
+    def read_rows(self, ids, marks, kinds=None):
         self.gate.wait()
         self.passes.append([len(x) for x in ids])
         if any(len(x) == 13 for x in ids):

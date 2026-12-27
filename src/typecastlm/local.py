@@ -50,7 +50,13 @@ class Reader:
         self.trunk = self.model.model
         self.names = [self.model.config.id2label[i]
                       for i in range(self.model.config.num_labels)]
-        self._rows: dict[str, torch.Tensor | None] = {}   # mark -> the rows that read it
+        self._rows: dict = {}                    # (kind or None, mark) -> the rows that read it
+        # a head trained per question kind carries extra labels `<kind>:<name>` (see server.Reader); the shared rows otherwise
+        self._kinded: dict = {}
+        for i, n in enumerate(self.names):
+            if ":" in n:
+                k, nm = n.split(":", 1)
+                self._kinded.setdefault(k, {})[nm] = i
         self._head = {n[len("mark_"):]: i for i, n in enumerate(self.names) if n.startswith("mark_")}
         self._tied = bool(getattr(self.model.config, "tie_word_embeddings", True))
         # The head emits one logit per answer and one per mark. A softmax over all of them is
@@ -79,7 +85,11 @@ class Reader:
         return self._chat(C["system"], body, C["tail"])
 
     # -- marks ----------------------------------------------------------------------------------
-    def _mark_rows(self, mark: str) -> torch.Tensor | None:
+    def _yn_index(self, kind: str) -> list[int]:
+        own = self._kinded.get(kind, {})
+        return [own[n] for n in ("true", "false", "unsure")] if all(n in own for n in ("true", "false", "unsure")) else [0, 1, 2]
+
+    def _mark_rows(self, mark: str, kind: str | None = None) -> torch.Tensor | None:
         """The directions that read this mark, or None if there are none.
 
         A mark is read by the head: its `mark_*` row is the vector the model writes that mark
@@ -90,6 +100,11 @@ class Reader:
         unequal, so averaging mixes an exact measurement with its weak copies (0.858 against
         0.873 on ARC). An untied model has only the head's row.
         """
+        own = self._kinded.get(kind or "", {}).get("mark_" + mark)
+        if own is not None:                      # this kind's own row
+            if (kind, mark) not in self._rows:
+                self._rows[(kind, mark)] = self.model.score.weight[own].float()[None]
+            return self._rows[(kind, mark)]
         if mark not in self._rows:
             rows = []
             if mark in self._head:
@@ -116,7 +131,13 @@ class Reader:
         return self._mark_rows(mark) is not None
 
     def _marks_for(self, ids: list[str], ordinal: bool) -> list[str]:
-        """Marks for the options: a rubric's own digits when usable, else letters or `0..9A..Z`."""
+        """Marks for the options: a rubric's own digits when usable, else letters or `0..9A..Z`;
+        with `score_marks: "position"` (decider-mini 1.7) a rubric's levels are 0..n-1 in order."""
+        if ordinal and self.cfg.get("score_marks") == "position":
+            lo, hi = self.cfg.get("score_levels", [2, 10])
+            if not lo <= len(ids) <= hi:
+                raise ValueError(f"a score takes from {lo} to {hi} levels, got {len(ids)}")
+            return list("0123456789"[: len(ids)])
         if ordinal:
             own = [str(x) for x in ids]
             if len(own) <= 10 and all(x.isdigit() and len(x) == 1 and self._has_mark(x)
@@ -143,23 +164,39 @@ class Reader:
         temperature. The third output takes no part in this softmax: it is fitted and calibrated
         as its own mode, and mixing the two would read one of them at the other's temperature."""
         yes, no = (v / self._temp("verdict") for v in z[:2])
+        sh = float((self.cal.get("verdict") or {}).get("shift", 0.0))   # true against false after the temperature, as reading.py
+        yes, no = yes + sh / 2, no - sh / 2
         m = max(yes, no)
         ey, en = math.exp(yes - m), math.exp(no - m)
         return dict(p={"yes": ey / (ey + en), "no": en / (ey + en)},
                     logits=dict(zip(self.names[:2], z[:2])))
 
     def _ternary(self, z: list[float]) -> dict:
-        """All three answers in one distribution, at the `three_answers` temperature."""
+        """All three answers in one distribution, at the `three_answers` temperature; with
+        `unsure_head: "independent"` (decider-mini 1.7) P(unsure) = σ((u + unsure_offset) /
+        unsure_temperature) and true / false share the rest at `temperature_with_unsure`."""
+        if self.cfg.get("unsure_head") == "independent":
+            c = self.cal.get("three_answers") or {}
+            pu = 1 / (1 + math.exp(-(z[2] + float(c.get("unsure_offset", 0.0)))
+                                   / float(c.get("unsure_temperature", 1.0))))
+            t, s = float(c.get("temperature_with_unsure", 1.0)), float(c.get("shift", 0.0))
+            yes, no = z[0] / t + s / 2, z[1] / t - s / 2
+            m = max(yes, no)
+            ey, en = math.exp(yes - m), math.exp(no - m)
+            p = dict(zip(self.names[:3], ((1 - pu) * ey / (ey + en), (1 - pu) * en / (ey + en), pu)))
+            return dict(p=p, verdict=max(p, key=p.get), logits=dict(zip(self.names[:3], z)))
         w = [v / self._temp("three_answers") for v in z]
+        sh = float((self.cal.get("three_answers") or {}).get("shift", 0.0))
+        w[0], w[1] = w[0] + sh / 2, w[1] - sh / 2
         m = max(w)
         e = [math.exp(v - m) for v in w]
         s = sum(e)
         p = dict(zip(self.names[:3], (v / s for v in e)))
         return dict(p=p, verdict=max(p, key=p.get), logits=dict(zip(self.names[:3], z)))
 
-    def _read(self, state: str, question: str, true: str, false: str) -> list[float]:
+    def _read(self, state: str, question: str, true: str, false: str, kind: str = "noul") -> list[float]:
         h = self._last(self._text(self._fold(state), question, true, false))
-        return self.model.score(h.to(self.model.score.weight.dtype)).float()[:3].tolist()
+        return self.model.score(h.to(self.model.score.weight.dtype)).float()[self._yn_index(kind)].tolist()
 
     @torch.no_grad()
     def noul(self, state: str, question: str, true: str, false: str) -> dict:
@@ -170,7 +207,7 @@ class Reader:
     def tfu(self, state: str, question: str, true: str, false: str) -> dict:
         """The same question over three answers: the two criteria and `unsure`, which is what is
         left when neither fits. No third criterion is written for it."""
-        return self._ternary(self._read(state, question, true, false))
+        return self._ternary(self._read(state, question, true, false, "tfu"))
 
     @torch.no_grad()
     def _pick(self, state: str, question: str, options: list[tuple[str, str]], ask: str,
@@ -180,12 +217,17 @@ class Reader:
         # how an option is listed and how the answer opens are the checkpoint's wording too;
         # without the keys, `A. text` and the yes/no tail
         line = self._marks_cfg("option_line", "{mark}. {text}", kind)
+        if ordinal and self.cfg.get("score_ordinal"):
+            raise ValueError("this checkpoint reads a score as level thresholds (`score_ordinal`), "
+                             "which this reader does not implement")
+        # `{marks}` in the ask line names the allowed answers ("0, 1, 2 or 3"; decider-mini 1.7)
+        named = marks[0] if len(marks) == 1 else ", ".join(marks[:-1]) + " or " + marks[-1]
         body = (f"<state>\n{self._fold(state)}\n</state>\n\n{question}\n\n"
                 + "\n".join(line.format(mark=m, text=desc) for m, (_, desc) in zip(marks, options))
-                + f"\n\n{ask}")
+                + f"\n\n{ask.replace('{marks}', named)}")
         h = self._last(self._chat(self._marks_cfg("system", CHOICE_SYSTEM, kind), body,
                                   self._marks_cfg("tail", self.cfg.get("tail", "Answer: "), kind)))
-        z = [float((self._mark_rows(m) @ h.float()).max()) for m in marks]
+        z = [float((self._mark_rows(m, kind) @ h.float()).max()) for m in marks]
         w = [v / self._temp("scale" if ordinal else "choice") for v in z]
         e = [math.exp(v - max(w)) for v in w]
         s = sum(e)
@@ -239,7 +281,7 @@ class Reader:
         h = self.trunk(input_ids=batch, past_key_values=cache, use_cache=True).last_hidden_state
         last = h[torch.arange(len(tails), device=dev),
                  torch.tensor([len(t) - 1 for t in tails], device=dev)]
-        z = self.model.score(last.to(self.model.score.weight.dtype)).float()[:, :3].tolist()
+        z = self.model.score(last.to(self.model.score.weight.dtype)).float()[:, self._yn_index("noul")].tolist()
         return [self._verdict(v) for v in z]
 
     def _new_cache(self):
